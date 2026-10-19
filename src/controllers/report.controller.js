@@ -163,7 +163,7 @@ export const resolveReport = async (req, res) => {
       details: { text, type, credit_amount, replaced_mail },
     });
 
-    const typeLabel = type === "replace" ? "reemplazo de credenciales" : type === "credit" ? `saldo de $${credit_amount}` : "rechazo";
+    const typeLabel = type === "replace" ? "reemplazo de credenciales" : type === "credit" ? `saldo de $${credit_amount}` : type === "reactivated" ? "reactivación de cuenta" : "rechazo";
     await createNotification(
       report.user,
       "Reporte resuelto",

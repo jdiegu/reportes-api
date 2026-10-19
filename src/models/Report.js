@@ -90,7 +90,7 @@ const reportSchema = new mongoose.Schema(
 
       type: {
         type: String,
-        enum: ["replace", "credit", "reject"],
+        enum: ["replace", "credit", "reject", "reactivated"],
       },
 
       replaced_mail: {

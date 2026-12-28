@@ -2,7 +2,9 @@ import Report from "../models/Report.js";
 import User from "../models/User.js";
 import AuditLog from "../models/AuditLog.js";
 import BalanceMovement from "../models/BalanceMovement.js";
+import SiteSettings from "../models/SiteSettings.js";
 import { createNotification } from "./notification.controller.js";
+import { isReportsReceptionClosedForRole } from "./siteSettings.controller.js";
 import fs from "fs";
 import path from "path";
 
@@ -31,6 +33,18 @@ async function notifyAdmins(title, message, type = "info", reportId = null) {
 
 export const createReport = async (req, res) => {
   try {
+    const siteSettings = await SiteSettings.getInstance();
+    if (isReportsReceptionClosedForRole(siteSettings, req.user?.role)) {
+      return res.status(403).json({
+        message: "La recepcion de nuevos reportes esta cerrada temporalmente. Puedes seguir consultando tus reportes existentes.",
+        code: "REPORTS_RECEPTION_CLOSED",
+        closureReason: siteSettings.closureReason || "",
+        closureMode: siteSettings.closureMode || "manual",
+        scheduledOpenAt: siteSettings.scheduledOpenAt || null,
+        recurringDays: siteSettings.recurringDays || [],
+      });
+    }
+
     const { user, mail, password, platform, platform_type, delivery_date, description, account_duration, is_batch, batch_emails } =
       req.body;
 
@@ -282,8 +296,102 @@ export const updateReport = async (req, res) => {
   }
 };
 
+const STATS_TIMEZONE = process.env.APP_TIMEZONE || "America/Mexico_City";
+
+function getZonedDateParts(date = new Date(), timeZone = STATS_TIMEZONE) {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const parts = {};
+  for (const p of fmt.formatToParts(date)) {
+    if (p.type !== "literal") parts[p.type] = p.value;
+  }
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+  };
+}
+
+function zonedDateTimeToUtc({ year, month, day, hour = 0, minute = 0, second = 0, millisecond = 0 }, timeZone = STATS_TIMEZONE) {
+  // Convert a wall-clock time in `timeZone` to a UTC Date.
+  const utcGuess = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millisecond));
+  const asTz = new Date(utcGuess.toLocaleString("en-US", { timeZone }));
+  const diff = utcGuess.getTime() - asTz.getTime();
+  return new Date(utcGuess.getTime() + diff);
+}
+
+function parseYmd(value) {
+  const m = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
+  return { year, month, day };
+}
+
+function ymdString({ year, month, day }) {
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function addUtcDays(ymd, days) {
+  const dt = new Date(Date.UTC(ymd.year, ymd.month - 1, ymd.day + days));
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() + 1, day: dt.getUTCDate() };
+}
+
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function resolveStatsRange(query = {}) {
+  const nowParts = getZonedDateParts(new Date(), STATS_TIMEZONE);
+  const hasFrom = query.from !== undefined && query.from !== "";
+  const hasTo = query.to !== undefined && query.to !== "";
+  if (hasFrom !== hasTo) {
+    return { error: "Debes enviar fecha inicial y fecha final." };
+  }
+
+  let from = hasFrom ? parseYmd(query.from) : { year: nowParts.year, month: nowParts.month, day: 1 };
+  let to = hasTo ? parseYmd(query.to) : { year: nowParts.year, month: nowParts.month, day: daysInMonth(nowParts.year, nowParts.month) };
+
+  if (!from || !to) {
+    return { error: "Formato de fecha invalido. Usa YYYY-MM-DD." };
+  }
+
+  const fromKey = ymdString(from);
+  const toKey = ymdString(to);
+  if (fromKey > toKey) {
+    return { error: "La fecha inicial no puede ser posterior a la fecha final." };
+  }
+
+  const start = zonedDateTimeToUtc({ ...from, hour: 0, minute: 0, second: 0, millisecond: 0 }, STATS_TIMEZONE);
+  const endExclusive = zonedDateTimeToUtc({ ...addUtcDays(to, 1), hour: 0, minute: 0, second: 0, millisecond: 0 }, STATS_TIMEZONE);
+
+  return { from: fromKey, to: toKey, start, endExclusive, timezone: STATS_TIMEZONE };
+}
+
 export const getStats = async (req, res) => {
   try {
+    const range = resolveStatsRange(req.query);
+    if (range.error) return res.status(400).json({ message: range.error });
+
+    const createdMatch = { createdAt: { $gte: range.start, $lt: range.endExclusive } };
+    const resolvedMatch = {
+      status: "resolved",
+      "resolution.resolvedAt": { $gte: range.start, $lt: range.endExclusive },
+    };
+    const creditResolvedMatch = {
+      "resolution.type": "credit",
+      "resolution.resolvedAt": { $gte: range.start, $lt: range.endExclusive },
+    };
+    const dateExpr = (field) => ({ $dateToString: { format: "%Y-%m-%d", date: field, timezone: STATS_TIMEZONE } });
+    const hourExpr = (field) => ({ $hour: { date: field, timezone: STATS_TIMEZONE } });
+
     const [
       totalReports,
       statusCounts,
@@ -298,30 +406,33 @@ export const getStats = async (req, res) => {
       reportsByHour,
       avgResolutionByDay,
     ] = await Promise.all([
-      Report.countDocuments(),
-      Report.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
+      Report.countDocuments(createdMatch),
       Report.aggregate([
+        { $match: createdMatch },
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]),
+      Report.aggregate([
+        { $match: createdMatch },
         { $group: { _id: "$platform", count: { $sum: 1 } } },
         { $sort: { count: -1 } },
       ]),
       Report.aggregate([
+        { $match: createdMatch },
         {
           $group: {
-            _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+            _id: dateExpr("$createdAt"),
             count: { $sum: 1 },
           },
         },
         { $sort: { _id: 1 } },
       ]),
       Report.aggregate([
-        { $match: { "resolution.type": "credit", "resolution.resolvedAt": { $exists: true } } },
+        { $match: creditResolvedMatch },
         { $sort: { "resolution.resolvedAt": 1 } },
         {
           $group: {
             _id: "$account_key",
-            date: {
-              $first: { $dateToString: { format: "%Y-%m-%d", date: "$resolution.resolvedAt" } },
-            },
+            date: { $first: dateExpr("$resolution.resolvedAt") },
             amount: { $first: { $ifNull: ["$resolution.credit_amount", 0] } },
           },
         },
@@ -329,7 +440,7 @@ export const getStats = async (req, res) => {
         { $sort: { _id: 1 } },
       ]),
       Report.aggregate([
-        { $match: { "resolution.type": "credit" } },
+        { $match: creditResolvedMatch },
         {
           $group: {
             _id: "$account_key",
@@ -338,15 +449,17 @@ export const getStats = async (req, res) => {
         },
         { $group: { _id: null, total: { $sum: "$amount" } } },
       ]),
+      // Top cuentas por saldo: estado actual (no dependiente de periodo de reportes)
       User.find({ role: "user", active: true })
         .sort({ balance: -1 })
         .limit(8)
-        .select("username name balance"),
+        .select("username name balance avatarSeed"),
       Report.aggregate([
+        { $match: createdMatch },
         {
           $group: {
             _id: {
-              date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+              date: dateExpr("$createdAt"),
               status: "$status",
             },
             count: { $sum: 1 },
@@ -356,6 +469,7 @@ export const getStats = async (req, res) => {
         { $sort: { date: 1 } },
       ]),
       Report.aggregate([
+        { $match: createdMatch },
         {
           $group: {
             _id: { platform: "$platform", status: "$status" },
@@ -366,9 +480,7 @@ export const getStats = async (req, res) => {
         { $sort: { platform: 1 } },
       ]),
       Report.aggregate([
-        {
-          $match: { status: "resolved", "resolution.resolvedAt": { $exists: true } },
-        },
+        { $match: resolvedMatch },
         {
           $group: {
             _id: null,
@@ -377,17 +489,16 @@ export const getStats = async (req, res) => {
         },
       ]),
       Report.aggregate([
-        { $group: { _id: { $hour: "$createdAt" }, count: { $sum: 1 } } },
+        { $match: createdMatch },
+        { $group: { _id: hourExpr("$createdAt"), count: { $sum: 1 } } },
         { $project: { _id: 0, hour: "$_id", count: 1 } },
         { $sort: { hour: 1 } },
       ]),
       Report.aggregate([
-        {
-          $match: { status: "resolved", "resolution.resolvedAt": { $exists: true } },
-        },
+        { $match: resolvedMatch },
         {
           $group: {
-            _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+            _id: dateExpr("$resolution.resolvedAt"),
             avgMs: { $avg: { $subtract: ["$resolution.resolvedAt", "$createdAt"] } },
           },
         },
@@ -403,6 +514,7 @@ export const getStats = async (req, res) => {
     const round = (n, p = 10) => Math.round(n * p) / p;
 
     res.json({
+      range: { from: range.from, to: range.to, timezone: range.timezone },
       totals: {
         reports: totalReports,
         pending: findCount("pending"),

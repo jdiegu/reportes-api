@@ -19,6 +19,12 @@ const userSchema = new mongoose.Schema(
       required: true,
     },
 
+    avatarSeed: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
     balance: {
       type: Number,
       default: 0,
@@ -27,5 +33,13 @@ const userSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
+
+userSchema.pre("validate", function () {
+  if (!this.avatarSeed || !String(this.avatarSeed).trim()) {
+    this.avatarSeed = this.username || "";
+  } else {
+    this.avatarSeed = String(this.avatarSeed).trim();
+  }
+});
 
 export default mongoose.model("User", userSchema);

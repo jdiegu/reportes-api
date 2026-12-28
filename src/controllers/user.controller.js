@@ -2,9 +2,24 @@ import bcrypt from "bcryptjs";
 import User from "../models/User.js";
 import BalanceMovement from "../models/BalanceMovement.js";
 
+function sanitizeUser(user) {
+  if (!user) return user;
+  return {
+    _id: user._id,
+    username: user.username,
+    name: user.name,
+    role: user.role,
+    phone: user.phone,
+    avatarSeed: user.avatarSeed || user.username || "",
+    balance: user.balance,
+    active: user.active,
+    createdAt: user.createdAt,
+  };
+}
+
 export const createUser = async (req, res) => {
   try {
-    const { username, password, role, phone, name } = req.body;
+    const { username, password, role, phone, name, avatarSeed } = req.body;
 
     if (!username || !password || !phone) {
       return res.status(400).json({ message: "Username, password y phone son obligatorios" });
@@ -18,18 +33,10 @@ export const createUser = async (req, res) => {
       name: name || "",
       role: role === "admin" ? "admin" : "user",
       phone,
+      avatarSeed: typeof avatarSeed === "string" && avatarSeed.trim() ? avatarSeed.trim() : username,
     });
 
-    res.status(201).json({
-      _id: user._id,
-      username: user.username,
-      name: user.name,
-      role: user.role,
-      phone: user.phone,
-      balance: user.balance,
-      active: user.active,
-      createdAt: user.createdAt,
-    });
+    res.status(201).json(sanitizeUser(user));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -38,6 +45,18 @@ export const createUser = async (req, res) => {
 export const getAllUsers = async (req, res) => {
   try {
     const users = await User.find().select("-password");
+    const missing = users.filter((u) => !u.avatarSeed || !String(u.avatarSeed).trim());
+    if (missing.length > 0) {
+      await Promise.all(
+        missing.map((u) =>
+          User.updateOne(
+            { _id: u._id, $or: [{ avatarSeed: { $exists: false } }, { avatarSeed: null }, { avatarSeed: "" }] },
+            { $set: { avatarSeed: u.username || "" } }
+          )
+        )
+      );
+      missing.forEach((u) => { u.avatarSeed = u.username || ""; });
+    }
     res.json(users);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -48,6 +67,13 @@ export const getUserById = async (req, res) => {
   try {
     const user = await User.findById(req.params.id).select("-password");
     if (!user) return res.sendStatus(404);
+    if (!user.avatarSeed || !String(user.avatarSeed).trim()) {
+      user.avatarSeed = user.username || "";
+      await User.updateOne(
+        { _id: user._id, $or: [{ avatarSeed: { $exists: false } }, { avatarSeed: null }, { avatarSeed: "" }] },
+        { $set: { avatarSeed: user.avatarSeed } }
+      );
+    }
     res.json(user);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -86,7 +112,7 @@ export const updateUser = async (req, res) => {
 
 export const updateOwnProfile = async (req, res) => {
   try {
-    const { name, phone, currentPassword, newPassword } = req.body;
+    const { name, phone, currentPassword, newPassword, avatarSeed } = req.body;
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "Usuario no encontrado" });
 
@@ -103,6 +129,10 @@ export const updateOwnProfile = async (req, res) => {
 
     if (name !== undefined) user.name = name;
     if (phone) user.phone = phone;
+    if (avatarSeed !== undefined) {
+      const nextSeed = typeof avatarSeed === "string" ? avatarSeed.trim() : "";
+      user.avatarSeed = nextSeed || user.username || "";
+    }
 
     await user.save();
 
@@ -112,6 +142,7 @@ export const updateOwnProfile = async (req, res) => {
       name: user.name,
       role: user.role,
       phone: user.phone,
+      avatarSeed: user.avatarSeed || user.username || "",
       balance: user.balance,
       active: user.active,
     });
@@ -122,10 +153,14 @@ export const updateOwnProfile = async (req, res) => {
 
 export const adminUpdateUser = async (req, res) => {
   try {
-    const { name, phone, password } = req.body;
+    const { name, phone, password, avatarSeed } = req.body;
     const update = {};
     if (name !== undefined) update.name = name;
     if (phone) update.phone = phone;
+    if (avatarSeed !== undefined) {
+      // will be normalized after loading/after update; keep explicit intent
+      update.avatarSeed = typeof avatarSeed === "string" ? avatarSeed.trim() : "";
+    }
 
     let user;
     if (password) {
@@ -133,12 +168,19 @@ export const adminUpdateUser = async (req, res) => {
       if (!user) return res.status(404).json({ message: "Usuario no encontrado" });
       if (name !== undefined) user.name = name;
       if (phone) user.phone = phone;
+      if (avatarSeed !== undefined) user.avatarSeed = typeof avatarSeed === "string" ? avatarSeed.trim() : "";
       user.password = await bcrypt.hash(password, 12);
       await user.save();
       user = user.toObject();
       delete user.password;
     } else {
-      user = await User.findByIdAndUpdate(req.params.id, update, { returnDocument: 'after' }).select("-password");
+      user = await User.findByIdAndUpdate(req.params.id, update, { returnDocument: 'after', runValidators: true }).select("-password");
+    }
+
+    if (user && (!user.avatarSeed || !String(user.avatarSeed).trim())) {
+      const seed = user.username || "";
+      await User.updateOne({ _id: user._id }, { $set: { avatarSeed: seed } });
+      user.avatarSeed = seed;
     }
 
     res.json(user);
@@ -241,6 +283,7 @@ export const updateUserRole = async (req, res) => {
       name: user.name,
       role: user.role,
       phone: user.phone,
+      avatarSeed: user.avatarSeed || user.username || "",
       balance: user.balance,
       active: user.active,
     });

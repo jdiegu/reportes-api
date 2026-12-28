@@ -39,6 +39,10 @@ const siteSettingsSchema = new mongoose.Schema(
         message: "Los dias deben estar entre 0 (domingo) y 6 (sabado)",
       },
     },
+    weeklyScheduleEnabled: {
+      type: Boolean,
+      default: false,
+    },
   },
   { timestamps: true }
 );

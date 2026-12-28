@@ -9,6 +9,7 @@ function sanitizeUser(user) {
     name: user.name || "",
     role: user.role,
     phone: user.phone,
+    avatarSeed: user.avatarSeed || user.username || "",
     balance: user.balance,
     active: user.active,
     createdAt: user.createdAt,
@@ -38,14 +39,23 @@ export const login = async (req, res) => {
       });
     }
 
-    const ok = await bcrypt.compare(password, user.password);
+        const ok = await bcrypt.compare(password, user.password);
     if (!ok) {
       return res.status(401).json({
-        message: "Credenciales inválidas",
+        message: "Credenciales invalidas",
       });
     }
 
-    const token = jwt.sign(
+    // Inicializacion segura para usuarios existentes (idempotente): solo si falta avatarSeed.
+    if (!user.avatarSeed || !String(user.avatarSeed).trim()) {
+      user.avatarSeed = user.username || "";
+      await User.updateOne(
+        { _id: user._id, $or: [{ avatarSeed: { $exists: false } }, { avatarSeed: null }, { avatarSeed: "" }] },
+        { $set: { avatarSeed: user.avatarSeed } }
+      );
+    }
+
+const token = jwt.sign(
       {
         id: user._id,
         username: user.username,
@@ -65,7 +75,7 @@ export const login = async (req, res) => {
 
 export const register = async (req, res) => {
   try {
-    const { username, password, phone } = req.body;
+    const { username, password, phone, avatarSeed } = req.body;
 
     if (!username || !password || !phone) {
       return res.status(400).json({
@@ -87,6 +97,7 @@ export const register = async (req, res) => {
       password: hashedPassword,
       role: "user",
       phone,
+      avatarSeed: typeof avatarSeed === "string" && avatarSeed.trim() ? avatarSeed.trim() : username,
     });
 
     const token = jwt.sign(
